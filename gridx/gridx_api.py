@@ -7,7 +7,9 @@ from .const import (
     LIVE_URL,
     GRANT_TYPE,
     DOMAIN,
-    DATA_ID_TOKEN,
+    DATA_ACCESS_TOKEN,
+    DEFAULT_AUDIENCE,
+    LEGACY_AUDIENCES,
     DATA_EXPIRES_AT,
     TOKEN_EXPIRATION_OFFSET,
 )
@@ -24,9 +26,12 @@ class GridXAPI:
         self.password = password
         self.client_id = client_id
         self.realm = realm
+        # The new gridX auth flow requires the audience to match the API
+        if not audience or audience in LEGACY_AUDIENCES:
+            audience = DEFAULT_AUDIENCE
         self.audience = audience
         self.gateway_id = None
-        self.id_token = None
+        self.access_token = None
                 
     async def authenticate(self):
         """Authenticate and obtain access token."""
@@ -45,10 +50,17 @@ class GridXAPI:
                 async with session.post(AUTH_URL, json=payload) as response:
                     response.raise_for_status()
                     data = await response.json()
-                    self.id_token = data.get("id_token")
+                    # Backend expects the access token, not the ID token
+                    self.access_token = data.get("access_token")
+                    if not self.access_token:
+                        raise RuntimeError("No access_token in auth response")
+                    expires_in = int(data.get("expires_in") or 0)
+                    # Never let the safety offset exceed half the lifetime,
+                    # otherwise every poll would trigger a re-authentication
+                    offset = min(TOKEN_EXPIRATION_OFFSET, expires_in // 2)
                     if self.hass:
-                        self.hass.data[DOMAIN][DATA_ID_TOKEN] = self.id_token
-                        self.hass.data[DOMAIN][DATA_EXPIRES_AT] = data.get("expires_in") + time.time() - TOKEN_EXPIRATION_OFFSET
+                        self.hass.data[DOMAIN][DATA_ACCESS_TOKEN] = self.access_token
+                        self.hass.data[DOMAIN][DATA_EXPIRES_AT] = time.time() + expires_in - offset
         except aiohttp.ClientError as err:
             _LOGGER.error("Authentication request failed: %s", err)
             raise
@@ -58,7 +70,7 @@ class GridXAPI:
 
     async def get_gateway_id(self):
         """Retrieve the gateway ID from the API."""
-        headers = {"Authorization": f"Bearer {self.id_token}"}
+        headers = {"Authorization": f"Bearer {self.access_token}"}
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(GATEWAYS_URL, headers=headers) as response:
@@ -77,13 +89,13 @@ class GridXAPI:
         now = time.time()
 
         # Ensure we have a token and gateway id
-        if self.id_token is None:
+        if self.access_token is None:
             await self.authenticate()
         if self.gateway_id is None:
             await self.get_gateway_id()
 
         # Validate token and gateway_id after retry
-        if self.id_token is None:
+        if self.access_token is None:
             raise RuntimeError("Failed to obtain authentication token")
         if self.gateway_id is None:
             raise RuntimeError("Failed to obtain gateway ID")
@@ -92,7 +104,7 @@ class GridXAPI:
             _LOGGER.info("Token expired, re-authenticating")
             await self.authenticate()
 
-        headers = {"Authorization": f"Bearer {self.id_token}"}
+        headers = {"Authorization": f"Bearer {self.access_token}"}
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(LIVE_URL.format(self.gateway_id), headers=headers) as response:
